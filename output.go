@@ -26,6 +26,9 @@ func PrintResults(results []SearchResult, query string) {
 		if project == "" {
 			project = fmt.Sprintf("project_%d", r.ProjectID)
 		}
+		if r.Ref != "" {
+			project += "@" + r.Ref
+		}
 
 		lines := strings.Split(r.Data, "\n")
 		for i, line := range lines {

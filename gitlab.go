@@ -7,16 +7,20 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"os"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/schollz/progressbar/v3"
 )
 
 type GitLabClient struct {
-	BaseURL    string
-	Token      string
-	HTTPClient *http.Client
+	BaseURL     string
+	Token       string
+	HTTPClient  *http.Client
+	AllBranches bool
 }
 
 type Project struct {
@@ -95,7 +99,12 @@ func (c *GitLabClient) searchByProjects(ctx context.Context, query, group string
 		return nil, err
 	}
 
-	fmt.Printf("搜索 %d 个项目...\n", len(projectList))
+	bar := progressbar.NewOptions(len(projectList),
+		progressbar.OptionSetDescription("搜索项目"),
+		progressbar.OptionSetWriter(os.Stderr),
+		progressbar.OptionShowCount(),
+		progressbar.OptionClearOnFinish(),
+	)
 
 	var (
 		mu      sync.Mutex
@@ -111,30 +120,47 @@ func (c *GitLabClient) searchByProjects(ctx context.Context, query, group string
 			sem <- struct{}{}
 			defer func() { <-sem }()
 
-			r, err := c.searchProject(ctx, p.ID, query, filename, extension)
-			if err != nil {
-				return
+			refs := []string{""}
+			if c.AllBranches {
+				if branches, err := c.listBranches(ctx, p.ID); err == nil && len(branches) > 0 {
+					refs = branches
+				}
 			}
-			mu.Lock()
-			for i := range r {
-				r[i].ProjectPath = p.PathWithNamespace
+
+			for _, ref := range refs {
+				r, err := c.searchProject(ctx, p.ID, query, filename, extension, ref)
+				if err != nil {
+					continue
+				}
+				mu.Lock()
+				for i := range r {
+					r[i].ProjectPath = p.PathWithNamespace
+					if ref != "" {
+						r[i].Ref = ref
+					}
+				}
+				results = append(results, r...)
+				mu.Unlock()
 			}
-			results = append(results, r...)
-			mu.Unlock()
+			bar.Add(1)
 		}(proj)
 	}
 
 	wg.Wait()
+	bar.Finish()
 	return results, nil
 }
 
-func (c *GitLabClient) searchProject(ctx context.Context, projectID int, query, filename, extension string) ([]SearchResult, error) {
+func (c *GitLabClient) searchProject(ctx context.Context, projectID int, query, filename, extension, ref string) ([]SearchResult, error) {
 	params := url.Values{"scope": {"blobs"}, "search": {query}, "per_page": {"100"}}
 	if filename != "" {
 		params.Set("filename", filename)
 	}
 	if extension != "" {
 		params.Set("filename", "*."+strings.TrimPrefix(extension, "."))
+	}
+	if ref != "" {
+		params.Set("ref", ref)
 	}
 
 	endpoint := fmt.Sprintf("/projects/%d/search", projectID)
@@ -168,6 +194,25 @@ func (c *GitLabClient) resolveProjects(ctx context.Context, group string, projec
 	}
 
 	return c.listUserProjects(ctx)
+}
+
+func (c *GitLabClient) listBranches(ctx context.Context, projectID int) ([]string, error) {
+	endpoint := fmt.Sprintf("/projects/%d/repository/branches?per_page=100", projectID)
+	body, _, err := c.doRequest(ctx, endpoint, nil)
+	if err != nil {
+		return nil, err
+	}
+	var branches []struct {
+		Name string `json:"name"`
+	}
+	if err := json.Unmarshal(body, &branches); err != nil {
+		return nil, err
+	}
+	names := make([]string, len(branches))
+	for i, b := range branches {
+		names[i] = b.Name
+	}
+	return names, nil
 }
 
 func (c *GitLabClient) getProject(ctx context.Context, idOrPath string) (Project, error) {
